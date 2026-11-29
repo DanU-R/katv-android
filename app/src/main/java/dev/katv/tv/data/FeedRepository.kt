@@ -312,8 +312,18 @@ object FeedRepository {
 
             for (e in 0 until entries.length()) {
                 val html = entries.getJSONObject(e).optJSONObject("content")?.optString("\$t", "") ?: ""
-                val blocks = html.split("<div class=\"kotak2")
-                for (b in blocks.drop(1)) {
+                // PENTING: jangan split pada string literal "<div class=\"kotak2".
+            // HTML asli memakai class gabungan: <div class="kotak2 modern-card" ...>
+            // sehingga split literal hanya menemukan sedikit blok (terukur 2 dari 65)
+            // dan mayoritas event hilang. Pakai regex pada tag pembuka.
+            val starts = Regex("""<div[^>]*class="[^"]*kotak2[^"]*"""").findAll(html)
+                .map { it.range.first }.toList()
+            val blocks = ArrayList<String>(starts.size)
+            for (i in starts.indices) {
+                val end = if (i + 1 < starts.size) starts[i + 1] else html.length
+                blocks.add(html.substring(starts[i], end))
+            }
+            for (b in blocks) {
                     val tm = Regex("data-time=\"([^\"]+)\"").find(b)?.groupValues?.get(1) ?: continue
                     val dur = Regex("data-duration=\"(\\d+)\"").find(b)?.groupValues?.get(1)?.toIntOrNull() ?: 120
                     val league = Regex("class=\"league-name\">([^<]+)").find(b)?.groupValues?.get(1)
