@@ -483,6 +483,14 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
                                     currentBrightness.floatValue = next
                                     applyBrightness(next)
                                     gestureIndicator = "brightness" to (next * 100).toInt()
+                                    // Bukti terukur: nilai window yang benar-benar dipakai
+                                    // sistem (tidak bisa diverifikasi dari luma layar karena
+                                    // kecerahan frame video ikut berubah).
+                                    playerVm.diag(
+                                        "GESTURE brightness from=$from next=$next " +
+                                            "win=${activity?.window?.attributes?.screenBrightness} " +
+                                            "pct=${(next * 100).toInt()}"
+                                    )
                                 } else {
                                     val from = playerVm.player?.volume ?: 0f
                                     val next = (from + delta).coerceIn(0f, 1f)
@@ -491,6 +499,9 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
                                     playerVm.muted = nowMuted
                                     muted = nowMuted
                                     gestureIndicator = "volume" to (next * 100).toInt()
+                                    playerVm.diag(
+                                        "GESTURE volume from=$from next=$next pct=${(next * 100).toInt()}"
+                                    )
                                 }
                             }
                         )

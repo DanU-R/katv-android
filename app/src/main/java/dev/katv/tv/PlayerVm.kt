@@ -108,6 +108,12 @@ class PlayerVm : ViewModel() {
             .build()
         instance.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                // Diagnostik: tanpa ini kegagalan DRM/decoder tidak terlihat sama sekali
+                // (video=[] dengan playing=true adalah gejalanya di track log).
+                diag(
+                    "PLAYBACK_ERROR ${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName} " +
+                        "msg=${error.message?.take(160)}"
+                )
                 onError?.invoke(error)
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -163,10 +169,18 @@ class PlayerVm : ViewModel() {
             serverIdx = idx
             val card = currentCard ?: return false
             triedServers.add(url)
-            val next = card.copy(channel = card.channel.copy(
-                hls = url,
-                jenis = if (url.contains(".m3u8", true)) "hls" else "dash-widevine"
-            ))
+            // JANGAN turunkan jenis ke "hls" hanya karena URL tidak mengandung .m3u8.
+            // Stream DASH (.mpd/.ism/manifest) akan diperlakukan sebagai HLS →
+            // ExoPlayer salah pilih MediaSource → state=IDLE, video mati, sementara
+            // channel yang sama ber-jenis dash-clearkey sebenarnya bisa diputar.
+            // Deteksi dari URL; kalau tidak jelas, pertahankan jenis asli channel.
+            val detected = when {
+                url.contains(".m3u8", true) -> "hls"
+                url.contains(".mpd", true) || url.contains(".ism", true) ||
+                    url.contains("/manifest", true) -> card.channel.jenis.ifBlank { "dash-widevine" }
+                else -> card.channel.jenis.ifBlank { "hls" }
+            }
+            val next = card.copy(channel = card.channel.copy(hls = url, jenis = detected))
             // PENTING: update currentCard supaya percobaan berikutnya memakai URL server
             // yang baru (kalau tidak, currentCard tetap URL lama dan failover mengulang).
             currentCard = next
@@ -363,11 +377,20 @@ class PlayerVm : ViewModel() {
         val builder = MediaItem.Builder()
             .setUri(channel.hls)
             .setMediaId(channel.id)
+        // Deteksi container dari URL JUGA, bukan hanya dari field jenis. Stream .mpd/.ism
+        // yang salah dilabeli "hls" (mis. dari server alternatif) harus tetap dianggap
+        // DASH — kalau tidak, ExoPlayer memilih HLS MediaSource untuk manifest MPD dan
+        // playback langsung mati di STATE_IDLE (terbukti di VM: video=[], state=1).
+        val urlIsDash = channel.hls.contains(".mpd", true) ||
+            channel.hls.contains(".ism", true) ||
+            channel.hls.contains("/manifest.mpd", true)
+        val urlIsHls = channel.hls.contains(".m3u8", true)
         if (channel.jenis.startsWith("dash", ignoreCase = true) ||
-            channel.jenis.equals("drm_rcti_plus", ignoreCase = true)
+            channel.jenis.equals("drm_rcti_plus", ignoreCase = true) ||
+            (urlIsDash && !urlIsHls)
         ) {
             builder.setMimeType(MimeTypes.APPLICATION_MPD)
-        } else if (channel.hls.contains(".m3u8", ignoreCase = true)) {
+        } else if (urlIsHls) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         val licenseUrl = channel.urlLicense.trim()
@@ -377,22 +400,64 @@ class PlayerVm : ViewModel() {
         // gagal buka (error "Source error" / layar hitam).
         val isDash = channel.jenis.startsWith("dash", true) || channel.hls.contains(".mpd", true) ||
             channel.hls.contains("/cenc", true)
+        // Key ClearKey bisa datang dari DUA field:
+        //  - clearkeys     : JSON map {kid_hex: key_hex}
+        //  - url_license   : JWK {"keys":[{kty,k,kid}]} ATAU base64 dari JWK tsb
+        //                     (feed SamuraiTV mengirim yang ini; dulu tidak dibaca →
+        //                      video terenkripsi tampil hitam karena tidak ada key).
+        val ckJson = run {
+            val raw = channel.clearkeys.trim()
+            if (raw.isNotEmpty() && raw != "{}") return@run raw
+            val lic = channel.urlLicense.trim()
+            if (lic.isEmpty()) return@run "{}"
+            if (lic.startsWith("{")) return@run lic
+            try {
+                String(android.util.Base64.decode(lic, android.util.Base64.URL_SAFE))
+            } catch (_: Exception) {
+                try {
+                    String(android.util.Base64.decode(lic, android.util.Base64.DEFAULT))
+                } catch (_: Exception) { "{}" }
+            }
+        }
         val ckObj = try {
-            org.json.JSONObject(channel.clearkeys.ifBlank { "{}" })
+            org.json.JSONObject(ckJson.ifBlank { "{}" })
         } catch (_: Exception) { org.json.JSONObject() }
         val hasKeys = isDash && ckObj.length() > 0
+        diag(
+            "DRM isDash=$isDash hasKeys=$hasKeys ckLen=${ckObj.length()} " +
+                "ckJsonLen=${ckJson.length} keySrc=${if (channel.clearkeys.isNotBlank() && channel.clearkeys != "{}") "clearkeys" else "license"} " +
+                "jenis=${channel.jenis} url=${channel.hls.takeLast(40)}"
+        )
         if (hasKeys) {
             val keys = org.json.JSONArray()
-            val it = ckObj.keys()
-            while (it.hasNext()) {
-                val kid = it.next()
-                val key = ckObj.getString(kid)
-                if (kid.length == 32 && key.length == 32) {
+            // Format A: JWK siap pakai — {"keys":[{"kty":"oct","k":"<b64url>","kid":"<b64url>"}]}
+            // Ini format yang dipakai feed (field url_license), sudah base64url.
+            val jwkArr = ckObj.optJSONArray("keys")
+            if (jwkArr != null) {
+                for (i in 0 until jwkArr.length()) {
+                    val e = jwkArr.optJSONObject(i) ?: continue
+                    val k = e.optString("k", "")
+                    val kid = e.optString("kid", "")
+                    if (k.isBlank() || kid.isBlank()) continue
                     val ko = org.json.JSONObject()
                     ko.put("kty", "oct")
-                    ko.put("k", b64url(hexBytes(key)))
-                    ko.put("kid", b64url(hexBytes(kid)))
+                    ko.put("k", k)
+                    ko.put("kid", kid)
                     keys.put(ko)
+                }
+            } else {
+                // Format B: map hex -> hex (32 char). Dipertahankan untuk data lama.
+                val it = ckObj.keys()
+                while (it.hasNext()) {
+                    val kid = it.next()
+                    val key = ckObj.getString(kid)
+                    if (kid.length == 32 && key.length == 32) {
+                        val ko = org.json.JSONObject()
+                        ko.put("kty", "oct")
+                        ko.put("k", b64url(hexBytes(key)))
+                        ko.put("kid", b64url(hexBytes(kid)))
+                        keys.put(ko)
+                    }
                 }
             }
             if (keys.length() > 0) {
