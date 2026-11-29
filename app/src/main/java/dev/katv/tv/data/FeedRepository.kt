@@ -39,6 +39,15 @@ object FeedRepository {
     private const val SAMURAI_FEED_URL =
         "https://raw.githubusercontent.com/DanU-R/katv-android/main/samurai_events.json"
     // Endpoint resmi Blogger (JSON, no captcha) — jadwal event paling segar.
+    // Player page SamuraiTV: sumber stream LANGSUNG. Feed GitHub hanya snapshot cron,
+    // jadi event baru (mis. Barcelona malam ini) tidak ada di sana dan dulu terbuang
+    // total karena server kosong -> event di-skip. Sekarang app fetch player page
+    // sendiri, snapshot cuma jadi fallback bila fetch gagal.
+    private const val SAMURAI_PLAYER = "https://live.samuraitv.biz.id/p/%s.html"
+    private const val SAMURAI_UA =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/120.0.0.0 Safari/537.36"
+
     private const val BLOGGER_JSON =
         "https://livesmrtv.blogspot.com/feeds/posts/default?alt=json&max-results=5"
     private val KEY = hex("99ca59b508fda1da71e41bb78f1e7bca")
@@ -177,6 +186,59 @@ object FeedRepository {
      * Cocokkan tombol javascript:xxx() dengan stream dari feed GitHub (by function name
      * yang gue simpan sbg "namespace" di feed). Return array event siap pakai.
      */
+    /** cache fungsi -> (streams, keys) selama satu sesi sync */
+    private val playerCache = HashMap<String, Pair<List<String>, Map<String, String>>>()
+
+    /**
+     * Ambil stream .m3u8/.mpd langsung dari player page SamuraiTV untuk satu nama
+     * fungsi javascript (mis. "beins2"). Return null kalau halaman tidak memberi stream.
+     */
+    private fun resolvePlayerPage(fn: String): Pair<List<String>, Map<String, String>>? {
+        playerCache[fn]?.let { return it }
+        val url = SAMURAI_PLAYER.format(fn)
+        val html = try {
+            URL(url).openConnection().let { c ->
+                c.connectTimeout = 7000
+                c.readTimeout = 9000
+                c.setRequestProperty("User-Agent", SAMURAI_UA)
+                c.setRequestProperty("Referer", "https://livesmrtv.blogspot.com/")
+                c.setRequestProperty("Cache-Control", "no-cache")
+                c.getInputStream().bufferedReader().use { it.readText() }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        if (html.contains("sorry/index") || html.contains("unusual traffic", true)) return null
+
+        val streamRe = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mpd)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+        val urls = mutableListOf<String>()
+        for (m in streamRe.findAll(html)) {
+            var u = m.value.replace("\\/", "/")
+            // buka wrapper index.php?url= / cors-proxy
+            unwrap@ for (round in 0 until 3) {
+                val q = Regex("[?&]url=([^&]+)").find(u)
+                if (q != null) {
+                    val cand = try {
+                        java.net.URLDecoder.decode(q.groupValues[1], "UTF-8")
+                    } catch (_: Exception) { "" }
+                    if (cand.startsWith("http")) { u = cand; continue@unwrap }
+                }
+                val proxy = Regex("""https?://(?:cors-proxy\.[\w.-]+|[\w.-]*cors[\w.-]*)/?(https?://.+)""",
+                    RegexOption.IGNORE_CASE).find(u)
+                if (proxy != null) { u = proxy.groupValues[1]; continue@unwrap }
+                break@unwrap
+            }
+            if (u.contains("googleusercontent") || u.contains("jsdelivr") || u.contains("index.php")) continue
+            if (u !in urls) urls.add(u)
+        }
+        val keys = Regex("""["']([0-9a-fA-F]{32})["']\s*:\s*["']([0-9a-fA-F]{32})["']""")
+            .findAll(html).associate { it.groupValues[1].lowercase() to it.groupValues[2].lowercase() }
+        if (urls.isEmpty()) return null
+        val res = urls to keys
+        playerCache[fn] = res
+        return res
+    }
+
     private fun fetchBloggerLive(base: org.json.JSONArray): org.json.JSONArray {
         val out = org.json.JSONArray()
         try {
@@ -189,6 +251,29 @@ object FeedRepository {
                 val nm = r.optString("name", "").lowercase()
                 byName[nm] = r
             }
+            // Pre-warm paralel: kumpulkan semua nama fungsi dari SELURUH html dulu,
+            // lalu resolve player page sekaligus. Tanpa ini fetch-nya sequential dan
+            // sync bisa lebih dari satu menit.
+            try {
+                val allHtml = StringBuilder()
+                for (e in 0 until entries.length()) {
+                    allHtml.append(entries.getJSONObject(e).optJSONObject("content")
+                        ?.optString("\$t", "") ?: "")
+                }
+                val uniqFns = Regex("javascript:(\\w+)\\(\\)").findAll(allHtml)
+                    .map { it.groupValues[1] }.distinct().take(60)
+                uniqFns.chunked(8).forEach { chunk ->
+                    val jobs = chunk.map { fn ->
+                        java.util.concurrent.CompletableFuture.supplyAsync(
+                            { runCatching { resolvePlayerPage(fn) }.getOrNull() },
+                            java.util.concurrent.Executors.newFixedThreadPool(8)
+                        )
+                    }
+                    jobs.forEach { it.get(12, java.util.concurrent.TimeUnit.SECONDS) }
+                }
+                android.util.Log.d("KaTvFeed", "prewarm selesai: ${playerCache.size} player page")
+            } catch (_: Exception) { }
+
             for (e in 0 until entries.length()) {
                 val html = entries.getJSONObject(e).optJSONObject("content")?.optString("\$t", "") ?: ""
                 val blocks = html.split("<div class=\"kotak2")
@@ -222,7 +307,47 @@ object FeedRepository {
                             if (fns.any { ns.contains(it.lowercase()) }) { matched = v; break }
                         }
                     }
-                    val servers = matched?.optString("servers", "[]") ?: "[]"
+                    // === STREAM: LIVE DARI SAMURAI DULU ===
+                    // Snapshot GitHub sering ketinggalan (cron 1x/hari) sehingga event
+                    // baru seperti Barcelona malam ini tidak punya entry -> dulu event
+                    // dibuang total. Sekarang resolve langsung dari player page.
+                    val liveServers = mutableListOf<String>()
+                    var liveKeys: Map<String, String> = emptyMap()
+                    // Batasi 4 tombol pertama: event bisa punya 7+ tombol dan fetch
+                    // semua membuat sync sangat lambat (ratusan request).
+                    for (fn in fns.take(4)) {
+                        val r = resolvePlayerPage(fn) ?: continue
+                        for (u in r.first) if (u !in liveServers) liveServers.add(u)
+                        if (liveKeys.isEmpty()) liveKeys = r.second
+                        if (liveServers.size >= 2) break
+                    }
+                    val servers = if (liveServers.isNotEmpty()) {
+                        val arr = org.json.JSONArray()
+                        fns.forEach { fn ->
+                            if (liveServers.isNotEmpty()) {
+                                val o = org.json.JSONObject()
+                                o.put("name", fn)
+                                o.put("url", liveServers.first())
+                                if (arr.length() == 0) arr.put(o)
+                            }
+                        }
+                        // semua stream live jadi server alternatif (failover)
+                        for (u in liveServers) {
+                            var dup = false
+                            for (i in 0 until arr.length()) {
+                                if (arr.getJSONObject(i).optString("url") == u) { dup = true; break }
+                            }
+                            if (!dup) {
+                                val o = org.json.JSONObject()
+                                o.put("name", "Samurai")
+                                o.put("url", u)
+                                arr.put(o)
+                            }
+                        }
+                        arr.toString()
+                    } else {
+                        matched?.optString("servers", "[]") ?: "[]"
+                    }
                     val arrS = try { org.json.JSONArray(servers) } catch (_: Exception) { org.json.JSONArray() }
                     if (arrS.length() == 0) continue  // benar-benar tidak ada stream -> skip
                     val row = org.json.JSONObject()
@@ -231,7 +356,11 @@ object FeedRepository {
                     row.put("name", name); row.put("tagline", "$league | $name")
                     row.put("hls", arrS.getJSONObject(0).optString("url", ""))
                     row.put("servers", servers)
-                    row.put("clearkeys", matched?.optString("clearkeys", "{}") ?: "{}")
+                    val ckJson = when {
+                        liveKeys.isNotEmpty() -> org.json.JSONObject(liveKeys as Map<*, *>).toString()
+                        else -> matched?.optString("clearkeys", "{}") ?: "{}"
+                    }
+                    row.put("clearkeys", ckJson)
                     row.put("logo", matched?.optString("logo", "") ?: "")
                     row.put("jenis", if (row.optString("hls").contains(".m3u8", true)) "hls" else "dash-widevine")
                     row.put("namespace", league)
