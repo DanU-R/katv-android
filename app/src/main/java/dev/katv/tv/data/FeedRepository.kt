@@ -211,11 +211,29 @@ object FeedRepository {
         }
         if (html.contains("sorry/index") || html.contains("unusual traffic", true)) return null
 
+        // === DUA VARIAN PLAYER PAGE (hasil reverse 29 Nov) ===
+        // A. Shaka:  const manifestUri = "https://.../cenc.mpd";
+        //            player.configure({drm:{clearKeys:{"<KID>":"<KEY>"}}})
+        // B. JW:     const DEFAULT_STREAM = "https://.../channelN.m3u8";
+        //            streamUrl = getQueryParam("src") || DEFAULT_STREAM
+        // Regex generik saja tidak cukup: halaman JW menyimpan URL di DEFAULT_STREAM
+        // (bukan atribut src), dan halaman Shaka butuh clearKeys agar DASH bisa dibuka.
+        val directU = mutableListOf<String>()
+        Regex("""manifestUri\s*=\s*\n?\s*"([^"]+)"""").find(html)?.let {
+            directU.add(it.groupValues[1].replace("\\/", "/"))
+        }
+        Regex("""DEFAULT_STREAM\s*=\s*\n?\s*"([^"]+)"""").find(html)?.let {
+            directU.add(it.groupValues[1].replace("\\/", "/"))
+        }
+
         // .m3u (tanpa 8) juga dipakai sebagian server (mis. .../channel17.m3u).
         // Tanpa varian ini, event seperti "Auxerre vs Marseille" kehilangan stream
         // saat tombol lain 404, sehingga event kadang hilang dari daftar.
         val streamRe = Regex("""https?://[^\s"'<>]+?\.(?:m3u8?|mpd)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
         val urls = mutableListOf<String>()
+        for (d in directU) {
+            if (d.startsWith("http") && d !in urls) urls.add(d)
+        }
         for (m in streamRe.findAll(html)) {
             var u = m.value.replace("\\/", "/")
             // buka wrapper index.php?url= / cors-proxy
