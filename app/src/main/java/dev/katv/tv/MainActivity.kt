@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import dev.katv.tv.ui.HomeScreen
@@ -93,6 +95,19 @@ class MainActivity : ComponentActivity() {
                                     playerVm.play(this@MainActivity, dc, force = true)
                                 }
                             }
+                        }
+                        // SATU sumber kebenaran orientasi, berbasis route aktif.
+                        // Player (HLS & embed) = landscape; splash/home = portrait.
+                        // Ditaruh di sini (bukan DisposableEffect per layar) supaya tidak
+                        // ada race: dispose layar lama bisa jalan SETELAH layar baru
+                        // memasang orientasinya, meninggalkan activity di ROTATION_90.
+                        val backStackEntry by navController.currentBackStackEntryAsState()
+                        val currentRoute = backStackEntry?.destination?.route
+                        androidx.compose.runtime.LaunchedEffect(currentRoute) {
+                            requestedOrientation =
+                                if (currentRoute?.startsWith("player") == true)
+                                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                         }
                         NavHost(navController = navController, startDestination = startRoute) {
                             composable("splash") {

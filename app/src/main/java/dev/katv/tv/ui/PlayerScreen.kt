@@ -71,9 +71,8 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
     val context = LocalContext.current
     DisposableEffect(Unit) {
         val activity = context as? ComponentActivity
-        // JANGAN paksa rotasi. Rotasi memicu recreate SurfaceView → surface baru attach ke
-        // ExoPlayer yang masih playing → frame stall ("freeze") di banyak device.
-        // Video tetap di-fit penuh (RESIZE_MODE_FIT) mengikuti orientasi apa pun.
+        // Orientasi TIDAK diatur di sini: MainActivity menurunkannya dari route aktif
+        // (player/* = landscape, lainnya portrait) supaya tidak ada race antar-dispose.
         val win = activity?.window
         // Jangan biarkan konten masuk ke area system bar.
         if (win != null) WindowCompat.setDecorFitsSystemWindows(win, false)
