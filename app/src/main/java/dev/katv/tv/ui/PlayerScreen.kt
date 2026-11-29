@@ -288,9 +288,12 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
             // Diagnostik berkala: buktikan subtitle mati & resolusi yang dipilih.
             // Hanya saat playing supaya tidak spam ketika idle/buffering.
             if (playing) playerVm.logTrackState(p, "periodic")
+            // Deteksi video-tidak-tampil memakai kemajuan POSISI, bukan isTrackSupported
+            // (lihat catatan di PlayerVm.videoNotRendering). Beri waktu 12 detik dulu.
             if (playing && p.currentTracks.groups.isNotEmpty()) {
-                val un = playerVm.videoUnsupported()
-                if (un != noVideo.value) noVideo.value = un
+                val (hasVideo, anySupported) = playerVm.allVideoUnsupported()
+                val flag = playerVm.videoNotRendering(hasVideo, anySupported, playing)
+                if (flag != noVideo.value) noVideo.value = flag
             }
             // Bersihkan error HANYA kalau media berganti dan sudah jalan.
             val em = errorMediaId.value

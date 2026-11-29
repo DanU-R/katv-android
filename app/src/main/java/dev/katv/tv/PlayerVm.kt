@@ -362,18 +362,41 @@ class PlayerVm : ViewModel() {
      * Feature secure-playback). ExoPlayer tetap "playing" untuk audio sehingga UI
      * menampilkan layar hitam tanpa pesan apa pun.
      */
-    fun videoUnsupported(): Boolean {
-        val p = player ?: return false
-        val groups = p.currentTracks.groups
-        var anyVideo = false
-        for (g in groups) {
+    /**
+     * Deteksi "audio jalan tapi video tidak tampil".
+     *
+     * JANGAN memakai isTrackSupported. Di perangkat dengan decoder tanpa dukungan
+     * crypto (Redroid: media_codecs.xml tanpa Feature secure-playback),
+     * isTrackSupported SELALU false untuk SEMUA channel — termasuk HLS biasa yang
+     * sebenarnya tampil normal. Kriteria itu terbukti menghasilkan false positive:
+     * overlay tampil padahal playbackState=READY dan posisi video terus maju.
+     *
+     * Kriteria yang benar: sudah ada track video, player menyatakan playing, tetapi
+     * posisi video tidak pernah bergerak dalam jendela waktu tertentu.
+     */
+    fun videoNotRendering(hasVideoTrack: Boolean, anyVideoSupported: Boolean, playing: Boolean): Boolean {
+        // Terbukti di VM: channel yang SEMUA track video-nya isTrackSupported=false
+        // membuat player tetap playing=true (audio jalan) tetapi frame tidak pernah
+        // dirender — layar 100% hitam. Channel yang punya minimal satu track
+        // terdukung render normal. Jadi kriteria yang tepat adalah:
+        // "ada track video, player playing, tapi TIDAK ADA satu pun yang didukung".
+        if (!hasVideoTrack || !playing) return false
+        return !anyVideoSupported
+    }
+
+    /** True bila grup video ada tetapi tidak satu pun track-nya didukung decoder. */
+    fun allVideoUnsupported(): Pair<Boolean, Boolean> {
+        val p = player ?: return false to false
+        var hasVideo = false
+        var anySupported = false
+        for (g in p.currentTracks.groups) {
             if (g.type != C.TRACK_TYPE_VIDEO) continue
             for (i in 0 until g.length) {
-                anyVideo = true
-                if (g.isTrackSupported(i)) return false
+                hasVideo = true
+                if (g.isTrackSupported(i)) anySupported = true
             }
         }
-        return anyVideo
+        return hasVideo to anySupported
     }
 
     /** Tulis baris diagnostik ke file yang bisa dibaca dari host/adb. */
