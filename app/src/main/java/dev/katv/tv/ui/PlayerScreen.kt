@@ -122,6 +122,9 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
     // TIDAK ADA frame yang dirender (mis. playlist 403 berisi HTML yang tetap di-parse).
     // Tanpa deteksi ini UI jadi layar hitam total tanpa pesan & tanpa tombol keluar.
     val stalled = remember { mutableStateOf(false) }
+    // Stream yang audio-nya jalan tapi semua track video tidak didukung decoder
+    // (konten cenc di perangkat tanpa crypto MediaCodec) → beri pesan, bukan layar hitam.
+    val noVideo = remember { mutableStateOf(false) }
     val lastPos = remember { mutableStateOf(-1L) }
     val retryKey = remember { mutableIntStateOf(0) }
     val retryCount = remember { mutableIntStateOf(0) }
@@ -281,6 +284,10 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
             // Diagnostik berkala: buktikan subtitle mati & resolusi yang dipilih.
             // Hanya saat playing supaya tidak spam ketika idle/buffering.
             if (playing) playerVm.logTrackState(p, "periodic")
+            if (playing && p.currentTracks.groups.isNotEmpty()) {
+                val un = playerVm.videoUnsupported()
+                if (un != noVideo.value) noVideo.value = un
+            }
             // Bersihkan error HANYA kalau media berganti dan sudah jalan.
             val em = errorMediaId.value
             if (em != null && nowMedia.isNotEmpty() && nowMedia != em && playing) {
@@ -667,6 +674,29 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
                         }
                     }
                 }
+            }
+        }
+
+        // Stream dengan video yang tidak bisa didekode: audio jalan, layar hitam.
+        // Tanpa pesan ini user melihat "channel rusak" padahal batas perangkat/DRM.
+        if (noVideo.value && error.value == null) {
+            Column(
+                Modifier.align(Alignment.Center).background(Color(0xEE000000)).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Video tidak didukung perangkat", color = Vermilion, fontFamily = SansFont,
+                    fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Audio & subtitle jalan, tapi decoder video di perangkat ini\n" +
+                        "tidak mendukung stream terenkripsi (DRM/cenc).\n" +
+                        "Coba channel lain.",
+                    color = Paper, fontFamily = MonoFont, fontSize = 12.sp,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(16.dp))
+                Text("KEMBALI", color = Quiet, fontFamily = MonoFont, fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp, modifier = Modifier.clickable { onBack() })
             }
         }
 

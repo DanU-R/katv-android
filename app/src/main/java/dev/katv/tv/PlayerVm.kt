@@ -327,26 +327,53 @@ class PlayerVm : ViewModel() {
             val text = StringBuilder()
             for (g in groups) {
                 for (i in 0 until g.length) {
-                    if (!g.isTrackSupported(i)) continue
                     val f = g.getTrackFormat(i)
                     val sel = if (g.isTrackSelected(i)) "*" else ""
+                    // JANGAN buang track yang isTrackSupported=false dari log: justru
+                    // itu bukti penting "track ada tapi tidak bisa dipakai decoder".
+                    // Sebelumnya filter ini membuat video=[] padahal track-nya ada.
+                    val sup = if (g.isTrackSupported(i)) "" else "!"
                     when (g.type) {
-                        C.TRACK_TYPE_VIDEO -> video.append("${f.width}x${f.height}$sel ")
-                        C.TRACK_TYPE_TEXT -> text.append("${f.language ?: "?"}$sel ")
+                        C.TRACK_TYPE_VIDEO ->
+                            video.append("${f.width}x${f.height}${f.codecs ?: "?"}$sup$sel ")
+                        C.TRACK_TYPE_TEXT -> text.append("${f.language ?: "?"}$sup$sel ")
                     }
                 }
             }
             val anyTextSelected = groups.any { g ->
                 g.type == C.TRACK_TYPE_TEXT && (0 until g.length).any { g.isTrackSelected(it) }
             }
+            val grpInfo = groups.joinToString(",") { "t${it.type}x${it.length}" }
             val line = "$where | video=[$video] text=[$text] textSelected=$anyTextSelected " +
                 "vol=${instance.volume} muted=${instance.volume == 0f} " +
-                "state=${instance.playbackState} playing=${instance.isPlaying}"
+                "state=${instance.playbackState} playing=${instance.isPlaying} " +
+                "groups=[$grpInfo]"
             android.util.Log.d("KaTvTracks", line)
             diag("TRACKS $line")
         } catch (e: Exception) {
             android.util.Log.d("KaTvTracks", "$where | log failed: ${e.message}")
         }
+    }
+
+    /**
+     * True bila stream punya track video TAPI semuanya tidak didukung decoder.
+     * Kasus nyata: konten DASH terenkripsi (cenc) di perangkat yang MediaCodec-nya
+     * tidak mendeklarasikan dukungan crypto (Redroid: media_codecs*.xml tanpa
+     * Feature secure-playback). ExoPlayer tetap "playing" untuk audio sehingga UI
+     * menampilkan layar hitam tanpa pesan apa pun.
+     */
+    fun videoUnsupported(): Boolean {
+        val p = player ?: return false
+        val groups = p.currentTracks.groups
+        var anyVideo = false
+        for (g in groups) {
+            if (g.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until g.length) {
+                anyVideo = true
+                if (g.isTrackSupported(i)) return false
+            }
+        }
+        return anyVideo
     }
 
     /** Tulis baris diagnostik ke file yang bisa dibaca dari host/adb. */
