@@ -251,27 +251,41 @@ object FeedRepository {
                 val nm = r.optString("name", "").lowercase()
                 byName[nm] = r
             }
-            // Pre-warm paralel: kumpulkan semua nama fungsi dari SELURUH html dulu,
-            // lalu resolve player page sekaligus. Tanpa ini fetch-nya sequential dan
-            // sync bisa lebih dari satu menit.
+            // Pre-warm TERBATAS: hanya tombol pertama dari event yang masih relevan
+            // (LIVE/UPCOMING + 6 jam ke belakang). JANGAN resolve semua fungsi di HTML:
+            // sumber mendeklarasikan ~500 player page, dan memfetch semuanya membuat
+            // server membalas 429 Too Many Requests — hasilnya event acak hilang dan
+            // jumlah event berubah tiap sync (terukur 31/42/63 pada sumber yang sama).
             try {
-                val allHtml = StringBuilder()
+                val nowS = System.currentTimeMillis() / 1000
+                val needFns = LinkedHashSet<String>()
+                val buf = StringBuilder()
                 for (e in 0 until entries.length()) {
-                    allHtml.append(entries.getJSONObject(e).optJSONObject("content")
+                    buf.append(entries.getJSONObject(e).optJSONObject("content")
                         ?.optString("\$t", "") ?: "")
                 }
-                val uniqFns = Regex("javascript:(\\w+)\\(\\)").findAll(allHtml)
-                    .map { it.groupValues[1] }.distinct().take(60)
-                uniqFns.chunked(8).forEach { chunk ->
-                    val jobs = chunk.map { fn ->
-                        java.util.concurrent.CompletableFuture.supplyAsync(
-                            { runCatching { resolvePlayerPage(fn) }.getOrNull() },
-                            java.util.concurrent.Executors.newFixedThreadPool(8)
-                        )
-                    }
-                    jobs.forEach { it.get(12, java.util.concurrent.TimeUnit.SECONDS) }
+                val all = buf.toString()
+                for (b in all.split("<div class=\"kotak2").drop(1)) {
+                    val tm = Regex("data-time=\"([^\"]+)\"").find(b)?.groupValues?.get(1) ?: continue
+                    val start = try {
+                        java.time.OffsetDateTime.parse(tm).toInstant().epochSecond
+                    } catch (_: Exception) { continue }
+                    if (start < nowS - 6 * 3600) continue
+                    val fns = Regex("href=\"javascript:(\\w+)\\(\\);?\"").findAll(b)
+                        .map { it.groupValues[1] }.take(2).toList()
+                    for (f in fns) if (needFns.size < 40) needFns.add(f)
                 }
-                android.util.Log.d("KaTvFeed", "prewarm selesai: ${playerCache.size} player page")
+                // 3 thread + jeda kecil: cukup cepat, tetap sopan terhadap server.
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
+                val jobs = needFns.map { fn ->
+                    java.util.concurrent.CompletableFuture.supplyAsync({
+                        Thread.sleep(120)
+                        runCatching { resolvePlayerPage(fn) }.getOrNull()
+                    }, pool)
+                }
+                jobs.forEach { runCatching { it.get(10, java.util.concurrent.TimeUnit.SECONDS) } }
+                pool.shutdown()
+                android.util.Log.d("KaTvFeed", "prewarm: ${needFns.size} diminta, ${playerCache.size} berhasil")
             } catch (_: Exception) { }
 
             for (e in 0 until entries.length()) {
@@ -394,33 +408,32 @@ object FeedRepository {
             out.put(row)
         }
 
-        // --- 1. SamuraiTV = SUMBER UTAMA. Fetch dari GitHub raw (PUBLIK, auto-update
-        //     lewat cron VPS) → fallback ke asset APK kalau network gagal. ---
+        // --- 1. EVENT = SAMURAI LANGSUNG. ---
+        // Snapshot GitHub TIDAK dipakai lagi sebagai basis event: isinya hasil cron yang
+        // bisa tertinggal berjam-jam, sehingga event seperti "Dep. A Coruna vs Barcelona"
+        // hilang dari daftar. Tab ini murni dari livesmrtv (jadwal) + player page Samurai
+        // (stream). Asset APK hanya dipakai bila jaringan mati total.
+        // Catatan: tab region (ID/SP/... alias "TV Nusantara") TIDAK terpengaruh — itu
+        // tetap memakai payload GitHub terenkripsi lewat jalur lain (REGIONS/SRC).
         var samuraiCount = 0
-        val samuraiRaw = try {
-            fetchUrl(SAMURAI_FEED_URL)
-        } catch (e: Exception) {
-            try {
-                context.assets.open("samurai_events.json").bufferedReader().use { it.readText() }
-            } catch (e2: Exception) { "" }
-        }
-        try {
-            val arr = org.json.JSONArray(samuraiRaw)
-            for (i in 0 until arr.length()) {
-                val row = arr.getJSONObject(i)
-                if (row.optString("hls", "").isBlank()) continue
-                add(row); samuraiCount++
-            }
-        } catch (e: Exception) { /* gagal parse -> fallback PPW/EsportEx */ }
 
         // Jadwal PALING SEGAR langsung dari JSON endpoint Blogger (no captcha).
         // Stream dicocokkan ke feed GitHub di atas. Blogger adalah sumber jadwal terbaru,
         // jadi kalau ia menghasilkan event, PAKAI itu — jangan dibandingkan jumlahnya
         // dengan feed lama (feed lama bisa lebih banyak tapi sudah basi).
+        // base = snapshot opsional (hanya untuk clearkeys/logo bila ada). Kalau kosong pun
+        // jadwal + stream tetap didapat karena fetchBloggerLive() resolve langsung ke Samurai.
+        val baseSnapshot = try {
+            org.json.JSONArray(fetchUrl(SAMURAI_FEED_URL))
+        } catch (_: Exception) {
+            try {
+                org.json.JSONArray(
+                    context.assets.open("samurai_events.json").bufferedReader().use { it.readText() }
+                )
+            } catch (_: Exception) { org.json.JSONArray() }
+        }
         val blogger = try {
-            if (samuraiRaw.isBlank()) org.json.JSONArray() else {
-                try { org.json.JSONArray(samuraiRaw) } catch (_: Exception) { org.json.JSONArray() }
-            }.let { fetchBloggerLive(it) }
+            fetchBloggerLive(baseSnapshot)
         } catch (_: Exception) { org.json.JSONArray() }
         if (blogger.length() > 0) {
             // Buang baris Samurai lama, ganti dengan jadwal Blogger yang lebih segar.
@@ -610,6 +623,11 @@ object FeedRepository {
             }
         }
 
+        // === TAB REGION (ID/SP/… = "TV Nusantara" dkk) ===
+        // Ini SATU-SATUNYA bagian yang masih bergantung pada repo GitHub payload
+        // terenkripsi (SRC). Event TIDAK lewat sini: EV dibangun di blok eventsJson
+        // di atas dari livesmrtv + player page Samurai, sehingga matinya VPS/cron
+        // tidak membuat tab EVENT kosong atau basi.
         for (code in REGIONS) {
             if (code == "EV") continue  // EV sudah ditangani di atas
             try {
