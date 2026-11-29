@@ -210,7 +210,10 @@ object FeedRepository {
         }
         if (html.contains("sorry/index") || html.contains("unusual traffic", true)) return null
 
-        val streamRe = Regex("""https?://[^\s"'<>]+?\.(?:m3u8|mpd)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+        // .m3u (tanpa 8) juga dipakai sebagian server (mis. .../channel17.m3u).
+        // Tanpa varian ini, event seperti "Auxerre vs Marseille" kehilangan stream
+        // saat tombol lain 404, sehingga event kadang hilang dari daftar.
+        val streamRe = Regex("""https?://[^\s"'<>]+?\.(?:m3u8?|mpd)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
         val urls = mutableListOf<String>()
         for (m in streamRe.findAll(html)) {
             var u = m.value.replace("\\/", "/")
@@ -376,7 +379,16 @@ object FeedRepository {
                     }
                     row.put("clearkeys", ckJson)
                     row.put("logo", matched?.optString("logo", "") ?: "")
-                    row.put("jenis", if (row.optString("hls").contains(".m3u8", true)) "hls" else "dash-widevine")
+                    // .m3u dan .m3u8 dua-duanya playlist HLS (sebagian server memakai
+                    // .m3u tanpa angka 8). Sebelumnya .m3u jatuh ke dash-widevine sehingga
+                    // ExoPlayer salah memilih MediaSource dan stream tidak tampil.
+                    val hlsUrl = row.optString("hls")
+                    row.put(
+                        "jenis",
+                        if (hlsUrl.contains(".m3u", true)) "hls"
+                        else if (hlsUrl.contains(".mpd", true)) "dash-widevine"
+                        else "hls"
+                    )
                     row.put("namespace", league)
                     row.put("t_stamp", start)
                     row.put("s_stamp", (start.toLong() + dur * 60).toString())

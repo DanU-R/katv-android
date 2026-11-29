@@ -219,11 +219,16 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
             }
             return@LaunchedEffect
         }
-        // Anchor identitas: saat MASUK first compose (retryKey==0), index VM bisa drift
-        // (duplicate channel / grid beda). Pakai URL yang benar-benar diputar di home
-        // sebagai source of truth supaya fullscreen selalu menampilkan channel yang sama.
-        // Retry (retryKey>0) SENGAJA dilewati supaya fallback error tetap jalan.
-        if (retryKey.intValue == 0 && playerVm.playingUrl.isNotBlank()) {
+        // Anchor identitas HANYA dipakai sebagai PENYELAMAT, bukan override pilihan user.
+        // Sebelumnya blok ini selalu memaksa currentIdx kembali ke index milik
+        // playerVm.playingUrl, sehingga memilih channel lain di home tidak berefek:
+        // layar tetap memutar tayangan sebelumnya. Sekarang anchor hanya aktif kalau
+        // slot yang diminta memang tidak punya URL (index drift / channel duplikat).
+        val requested = cards.getOrNull(currentIdx)
+        if (retryKey.intValue == 0 &&
+            (requested == null || requested.channel.hls.isBlank()) &&
+            playerVm.playingUrl.isNotBlank()
+        ) {
             val anchor = cards.indexOfFirst { it.channel.hls == playerVm.playingUrl }
             if (anchor >= 0 && anchor != currentIdx) {
                 currentIdx = anchor
