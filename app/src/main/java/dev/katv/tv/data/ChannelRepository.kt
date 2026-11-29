@@ -66,12 +66,40 @@ object ChannelRepository {
     /** Dipanggil setelah feed refresh supaya grid rebuild dari data segar. */
     fun clearCache() { allCache = null }
 
+    /**
+     * Baca channels.json dengan mempertimbangkan VERSI cache.
+     *
+     * Bug lama: cache di filesDir selalu menang atas asset tanpa cek umur, sehingga
+     * setelah APK baru dipasang app tetap menampilkan data lama (terlihat: event
+     * "24 Nov"/"27 Nov" padahal hari ini 29 Nov, dan Barcelona tidak muncul).
+     * Sekarang cache hanya dipakai bila ditulis oleh build yang sama.
+     */
     private fun readSource(context: Context, name: String): String {
         val cached = java.io.File(context.filesDir, name)
+        val stamp = java.io.File(context.filesDir, "cache_version.txt")
+        val want = cacheTag(context)
+        val fresh = try {
+            stamp.exists() && stamp.readText().trim() == want
+        } catch (_: Exception) { false }
         return when {
-            cached.exists() && cached.length() > 50 -> cached.readText()
-            else -> context.assets.open(name).bufferedReader().use { it.readText() }
+            cached.exists() && cached.length() > 50 && fresh -> cached.readText()
+            else -> {
+                // Buang cache basi supaya sync berikutnya menulis ulang.
+                if (cached.exists() && !fresh) cached.delete()
+                context.assets.open(name).bufferedReader().use { it.readText() }
+            }
         }
+    }
+
+    /** Penanda versi cache: versi aplikasi + ukuran asset channels.json. */
+    private fun cacheTag(context: Context): String {
+        val vName = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+        } catch (_: Exception) { "?" }
+        val assetLen = try {
+            context.assets.openFd("channels.json").length
+        } catch (_: Exception) { 0L }
+        return "$vName|$assetLen"
     }
 
     /** Tab dinamis: Events -> kategori (urutan numeric) -> negara. */

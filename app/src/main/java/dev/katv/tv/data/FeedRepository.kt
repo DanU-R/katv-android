@@ -24,7 +24,8 @@ object FeedRepository {
     private var synced = false
 
     /** Reset hanya dipakai saat pull-to-refresh manual. */
-    fun resetSync() { synced = false }
+    private var lastSyncAt = 0L
+    fun resetSync() { synced = false; lastSyncAt = 0L }
     fun isSynced(): Boolean = synced
     private const val SRC = "https://raw.githubusercontent.com/movietrailersxxi-pixel/newalpha/main/dt/v218_alpha/%s.json"
     // Source alternatif untuk EV: repo duktek2 punya lebih banyak event (18 vs 1).
@@ -585,7 +586,12 @@ object FeedRepository {
      * @return jumlah channel, atau -1 kalau gagal total.
      */
     suspend fun syncFeed(context: Context): Int = withContext(Dispatchers.IO) {
-        if (synced) return@withContext -2  // sudah sync di process ini, skip
+        // Sebelumnya "sekali per proses" membuat event baru tidak pernah masuk kalau
+        // app dibiarkan terbuka berjam-jam. Sekarang sync diulang bila hasil terakhir
+        // lebih tua dari 10 menit.
+        if (synced && System.currentTimeMillis() - lastSyncAt < 10 * 60_000L) {
+            return@withContext -2
+        }
         val rows = StringBuilder("[")
         var count = 0
         val fields = arrayOf("region","region_name","id","name","tagline","hls","logo","jenis",
@@ -671,7 +677,17 @@ object FeedRepository {
         rows.append(']')
         if (count > 100) {
             File(context.filesDir, "channels.json").writeText(rows.toString())
+            // Tandai versi cache supaya readSource() tahu data ini milik build sekarang.
+            try {
+                val vName = context.packageManager
+                    .getPackageInfo(context.packageName, 0).versionName ?: "?"
+                val assetLen = try {
+                    context.assets.openFd("channels.json").length
+                } catch (_: Exception) { 0L }
+                File(context.filesDir, "cache_version.txt").writeText("$vName|$assetLen")
+            } catch (_: Exception) { }
             synced = true
+            lastSyncAt = System.currentTimeMillis()
             count
         } else -1
     }
