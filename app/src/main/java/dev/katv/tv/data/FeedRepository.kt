@@ -476,6 +476,24 @@ object FeedRepository {
         val blogger = try {
             fetchBloggerLive(baseSnapshot)
         } catch (_: Exception) { org.json.JSONArray() }
+        if (blogger.length() == 0) {
+            // Fetch langsung gagal (jaringan mati / Samurai down). Pakai asset APK
+            // sebagai cadangan supaya tab EVENTS tidak kosong sama sekali. Asset ini
+            // TIDAK menjadi sumber utama — hanya jaring pengaman offline.
+            try {
+                val assetRows = org.json.JSONArray(
+                    context.assets.open("samurai_events.json").bufferedReader().use { it.readText() }
+                )
+                for (i in 0 until assetRows.length()) {
+                    val r = assetRows.getJSONObject(i)
+                    if (r.optString("hls", "").isNotBlank()) {
+                        add(r)
+                        samuraiCount++
+                    }
+                }
+                android.util.Log.d("KaTvFeed", "fallback asset offline: ${assetRows.length()} baris")
+            } catch (_: Exception) { }
+        }
         if (blogger.length() > 0) {
             // Buang baris Samurai lama, ganti dengan jadwal Blogger yang lebih segar.
             var i = out.length() - 1
