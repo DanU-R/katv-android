@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -215,10 +216,20 @@ fun HomeScreen(playerVm: PlayerVm, onOpenPlayer: (Int) -> Unit) {
     // Reset saat layar ini kembali aktif (balik dari player) — kalau tidak, semua tap
     // berikutnya diblokir guard.
     LaunchedEffect(Unit) { navigating = false }
+    // Info "event sudah selesai" (bukan error) — ditampilkan tanpa membuka player.
+    var finishedInfo by remember { mutableStateOf<String?>(null) }
+
     fun openPlayer(index: Int) {
         if (navigating) return
-        navigating = true
         val safe = if (cards.isEmpty()) 0 else index.coerceIn(cards.indices)
+        // Event yang sudah SELESAI tidak dibuka: stream-nya pasti mati, jadi user hanya
+        // akan melihat overlay error. Lebih baik beri tahu jam tayangnya.
+        val target = cards.getOrNull(safe)
+        if (target != null && target.eventStatus.equals("SELESAI", true)) {
+            finishedInfo = target.channelName + "|" + target.subtitle
+            return
+        }
+        navigating = true
         heroViewRef.value?.player = null
         playerVm.tab = tab
         playerVm.tabCode = tabCode
@@ -305,6 +316,7 @@ fun HomeScreen(playerVm: PlayerVm, onOpenPlayer: (Int) -> Unit) {
     // HLS yang rapuh (fallback EVENTS/C5/SP). Biarkan view hierarchy yang membuang
     // PlayerView lama; referensi ke player di view lama tidak berbahaya.
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize().background(Obsidian)) {
         // ── STICKY hero player: di LUAR Column yang discroll ─────────────────
         Box(
@@ -628,7 +640,8 @@ fun HomeScreen(playerVm: PlayerVm, onOpenPlayer: (Int) -> Unit) {
                         active = idx == selected,
                         focusRequester = if (idx == 0) firstCardFocus else null,
                         onClick = { selected = idx },
-                        onClickLive = { openPlayer(idx) }
+                        onClickLive = { openPlayer(idx) },
+                        onFinished = { finishedInfo = it }
                     )
                 }
             }
@@ -666,6 +679,39 @@ fun HomeScreen(playerVm: PlayerVm, onOpenPlayer: (Int) -> Unit) {
             }
         }
     }
+
+    // Panel "event sudah selesai". Ditaruh SESUDAH Column di dalam Box, karena
+    // kalau diletakkan sebelumnya ia tertutup Column(fillMaxSize) dan tidak pernah
+    // terlihat (bug yang membuat panel tidak muncul sama sekali).
+    finishedInfo?.let { info ->
+        val nm = info.substringBefore("|")
+        val jam = info.substringAfter("|", "")
+        Box(
+            Modifier.fillMaxSize().background(Color(0xEE000000)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                Modifier.background(Color(0xFF141416), RoundedCornerShape(14.dp)).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Event sudah selesai", color = Vermilion, fontFamily = SansFont,
+                    fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Spacer(Modifier.height(10.dp))
+                Text(nm, color = Paper, fontFamily = SansFont, fontSize = 13.sp,
+                    textAlign = TextAlign.Center)
+                if (jam.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(jam, color = Quiet, fontFamily = MonoFont, fontSize = 11.sp,
+                        textAlign = TextAlign.Center)
+                }
+                Spacer(Modifier.height(18.dp))
+                Text("TUTUP", color = Vermilion, fontFamily = MonoFont,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                    modifier = Modifier.clickable { finishedInfo = null })
+            }
+        }
+    }
+    }
 }
 
 @Composable
@@ -696,7 +742,8 @@ private fun ChannelRowView(
     active: Boolean,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
-    onClickLive: () -> Unit
+    onClickLive: () -> Unit,
+    onFinished: (String) -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -749,7 +796,13 @@ private fun ChannelRowView(
                 st,
                 color = when (st) { "LIVE" -> Vermilion; "UPCOMING" -> Paper; else -> Quiet },
                 fontFamily = MonoFont, fontSize = 10.sp,
-                modifier = Modifier.clickable { onClickLive() }
+                // Guard di sini memakai CARD ITU SENDIRI, bukan hasil cards.indexOf(card)
+                // yang bisa menunjuk kartu lain saat ada duplikat. Inilah sebab panel
+                // "sudah selesai" tidak pernah muncul walau guard di openPlayer ada.
+                modifier = Modifier.clickable {
+                    if (st == "SELESAI") onFinished(card.channelName + "|" + card.subtitle)
+                    else onClickLive()
+                }
             )
         }
     }

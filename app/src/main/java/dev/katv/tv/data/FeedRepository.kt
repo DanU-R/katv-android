@@ -508,8 +508,34 @@ object FeedRepository {
             samuraiCount = out.length()
         }
 
-        // Kalau Samurai kosong, PAKAI PPW + EsportEx sbg cadangan (jangan biarkan tab EV kosong).
-        val useFallback = samuraiCount == 0
+        // Kalau Samurai kosong — ATAU semua event Samurai sudah BASI — pakai PPW + EsportEx
+        // sebagai cadangan. Jangan biarkan tab EV kosong.
+        //
+        // Bug lama: syaratnya cuma `samuraiCount == 0`. Snapshot Samurai berisi 22 pertandingan
+        // kemarin (semua sudah selesai) tetap dianggap "cukup", sehingga fallback dinamis
+        // (api.ppv.st / api.esportex.site) tidak pernah dipanggil. Semua baris basi itu lalu
+        // disaring habis oleh filter waktu di ChannelRepository.loadGrid -> tab EV menampilkan
+        // "No channels available" padahal ada puluhan event hidup di sumber dinamis.
+        val nowSecFresh = System.currentTimeMillis() / 1000
+        fun rowIsFresh(r: org.json.JSONObject): Boolean {
+            val tag = r.optString("tagline", "").trim()
+            if (tag.startsWith("LIVE 24/7", true)) return true
+            val s = r.optString("s_stamp", "").toLongOrNull() ?: 0L
+            val t = r.optString("t_stamp", "").toLongOrNull() ?: 0L
+            return when {
+                s > 0L -> s >= nowSecFresh - 6 * 3600
+                t > 0L -> t >= nowSecFresh - 6 * 3600
+                else -> false
+            }
+        }
+        var freshSamurai = 0
+        for (fi in 0 until out.length()) {
+            if (rowIsFresh(out.getJSONObject(fi))) freshSamurai++
+        }
+        val useFallback = samuraiCount == 0 || freshSamurai == 0
+        if (useFallback) {
+            android.util.Log.d("KaTvFeed", "samurai basi/kosong (rows=$samuraiCount fresh=$freshSamurai) -> aktifkan PPW+EsportEx")
+        }
 
         // --- 2. PPW (api.ppv.st) --- hanya kalau Samurai kosong
         if (useFallback) try {

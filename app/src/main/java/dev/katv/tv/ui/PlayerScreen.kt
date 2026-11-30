@@ -128,6 +128,9 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
     val retryKey = remember { mutableIntStateOf(0) }
     val retryCount = remember { mutableIntStateOf(0) }
     val maxRetries = 3
+    // Auto-skip: berapa channel dilewati karena tidak bisa dirender.
+    val skipCount = remember { mutableIntStateOf(0) }
+    val maxSkips = 5
     val failed = remember { mutableStateOf<Set<Int>>(emptySet()) }
     val loading = remember { mutableStateOf(false) }
     val card = if (playerVm.deeplinkMode) playerVm.deeplinkCard else cards.getOrNull(currentIdx)
@@ -165,11 +168,19 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
                     // menganggap ini percobaan baru dan loop kembali tanpa pernah menampilkan
                     // pesan. Biarkan mentok supaya user lihat error + tombol RETRY.
                 } else if (playerVm.deeplinkMode) {
-                    // Deep-link: TIDAK ada channel lain untuk dicoba. Tampilkan error
-                    // (sebelumnya layar cuma hitam tanpa info apa pun).
-                    errorMediaId.value = playerVm.player?.currentMediaItem?.mediaId
-                    error.value = "Stream tidak bisa dimuat.\nURL mungkin sudah mati / diblok."
-                    loading.value = false
+                    // Deep-link: tidak ada daftar channel, tetapi kalau masih ada sisa
+                    // jatah retry coba muat ulang sekali sebelum menyerah (server CDN
+                    // kadang menolak permintaan pertama lalu lolos pada percobaan kedua).
+                    if (retryCount.intValue < 1) {
+                        retryCount.intValue++
+                        error.value = null
+                        loading.value = true
+                        retryKey.intValue++
+                    } else {
+                        errorMediaId.value = playerVm.player?.currentMediaItem?.mediaId
+                        error.value = "Stream tidak bisa dimuat.\nURL mungkin sudah mati / diblok."
+                        loading.value = false
+                    }
                 } else if (cards.isEmpty()) {
                     // Tidak ada card sama sekali: jangan loop, tampilkan pesan.
                     errorMediaId.value = playerVm.player?.currentMediaItem?.mediaId
@@ -293,7 +304,37 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
             if (playing && p.currentTracks.groups.isNotEmpty()) {
                 val (hasVideo, anySupported) = playerVm.allVideoUnsupported()
                 val flag = playerVm.videoNotRendering(hasVideo, anySupported, playing)
-                if (flag != noVideo.value) noVideo.value = flag
+                if (flag != noVideo.value) {
+                    noVideo.value = flag
+                    // AUTO-SKIP: video tidak bisa dirender (semua track unsupported).
+                    // Jangan biarkan user menatap layar hitam — lompat ke channel berikut
+                    // yang belum gagal. Batas percobaan sama dengan maxRetries supaya
+                    // tidak berputar tanpa henti kalau semua channel DRM.
+                    // Counter TERPISAH: retryCount direset setiap kali playing=true,
+                    // sehingga kalau dipakai untuk skip, hitungan tidak pernah naik dan
+                    // auto-skip berhenti setelah 1-2 kali. skipCount hanya direset saat
+                    // user menekan RETRY atau channel benar-benar tampil.
+                    if (flag && !playerVm.deeplinkMode &&
+                        skipCount.intValue < maxSkips && cards.isNotEmpty()
+                    ) {
+                        skipCount.intValue++
+                        val from = currentIdx
+                        failed.value = failed.value + from
+                        val dead = failed.value
+                        val nxt = (1..cards.size).map { (from + it) % cards.size }
+                            .firstOrNull { it !in dead }
+                        android.util.Log.d("KaTvSkip", "skip $from -> $nxt (${skipCount.intValue}/$maxSkips)")
+                        playerVm.diag("SKIP idx=$from -> $nxt n=${skipCount.intValue}/$maxSkips")
+                        if (nxt != null) {
+                            currentIdx = nxt
+                            noVideo.value = false
+                            retryKey.intValue++
+                        } else {
+                            // semua sudah dicoba: tampilkan overlay sebagai jalan terakhir
+                            failed.value = emptySet()
+                        }
+                    }
+                }
             }
             // Bersihkan error HANYA kalau media berganti dan sudah jalan.
             val em = errorMediaId.value
@@ -731,6 +772,7 @@ fun PlayerScreen(playerVm: PlayerVm, channelIndex: Int, onBack: () -> Unit) {
                             // Retry manual harus mengulang dari nol: reset counter & daftar gagal,
                             // kalau tidak, retryCount sudah mentok → langsung error lagi.
                             retryCount.intValue = 0
+                            skipCount.intValue = 0
                             failed.value = emptySet()
                             stalled.value = false
                             playerVm.resetServersForRetry()
