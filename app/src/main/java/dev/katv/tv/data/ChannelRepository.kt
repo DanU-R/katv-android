@@ -118,6 +118,23 @@ object ChannelRepository {
     }
 
     /**
+     * Kata kunci untuk mendeteksi event SEPKBOLA (soccer/football).
+     * Dipakai loadGrid untuk memprioritaskan pertandingan sepakbola yang sedang LIVE
+     * ke paling atas daftar EVENTS. Sengaja TIDAK memakai kata "football" telanjang
+     * karena di feed Amerika "football" = NFL (bukan sepakbola); itu ditangani
+     * "american football"/"nfl" yang tidak ada di daftar ini.
+     */
+    private val FOOTBALL_WORDS = listOf(
+        "soccer", "sepak bola", "sepakbola",
+        "premier league", "epl", "la liga", "laliga", "serie a", "bundesliga",
+        "ligue 1", "eredivisie", "liga mx", "brasileirao", "champions league",
+        "uefa", "fifa", "world cup", "copa", "fa cup", "carabao", "community shield"
+        // Catatan: "vs" TIDAK dipakai — NFL/NBA/NHL juga berformat "A vs B", jadi
+        // memakainya akan salah prioritas. Sepakbola tertangkap dari nama liga di atas;
+        // event "A vs B" tanpa nama liga tetap masuk sebagai sport lewat isSport().
+    )
+
+    /**
      * Real data only: program title = channel name, subtitle = tagline,
      * hero artwork = channel logo. No mockup placeholders.
      */
@@ -180,15 +197,36 @@ object ChannelRepository {
                 }
                 .distinctBy { it.id }
                 .sortedWith(compareBy<ChannelDto> { ch ->
+                    // === PRIORITAS TERTINGGI: SEPKBOLA yang sedang LIVE di paling atas ===
+                    // Operator minta: perbandingan sepakbola yang live tampil pertama.
+                    // Upcoming boleh di bawah, tidak masalah.
                     val t = ch.tStamp.toLongOrNull() ?: 0L
                     val s = ch.sStamp.toLongOrNull() ?: 0L
                     val always = t <= 0L || ch.tagline.trim().startsWith("LIVE 24/7", true)
                     val live = !always && t > 0 && s > 0 && t <= nowSec && nowSec < s
+                    val n = ch.name.lowercase()
+                    val tag = ch.tagline.lowercase()
+                    // namespace diisi dari "league" sumber (mis. "Serie A", "NBA", "NFL")
+                    // — penanda paling andal untuk membedakan sepakbola dari NFL.
+                    val ns = ch.namespace.lowercase()
+                    val isFootball = FOOTBALL_WORDS.any { n.contains(it) || tag.contains(it) || ns.contains(it) }
                     when {
-                        always -> 0L          // 24/7 paling stabil → depan
-                        live -> 1L            // event sedang LIVE
-                        else -> 2L            // UPCOMING / baru selesai
+                        live && isFootball -> 0L     // sepakbola LIVE → paling atas
+                        always -> 1L                 // 24/7 paling stabil
+                        live -> 2L                   // event LIVE non-sepakbola
+                        else -> 3L                   // UPCOMING / baru selesai
                     }
+                }.thenBy { ch ->
+                    // dalam grup sepakbola LIVE: yang paling baru mulai dulu
+                    val t = ch.tStamp.toLongOrNull() ?: 0L
+                    val s = ch.sStamp.toLongOrNull() ?: 0L
+                    val always = t <= 0L || ch.tagline.trim().startsWith("LIVE 24/7", true)
+                    val live = !always && t > 0 && s > 0 && t <= nowSec && nowSec < s
+                    val n = ch.name.lowercase()
+                    val tag = ch.tagline.lowercase()
+                    val ns = ch.namespace.lowercase()
+                    val isFootball = FOOTBALL_WORDS.any { n.contains(it) || tag.contains(it) || ns.contains(it) }
+                    if (live && isFootball) 0L else 1L
                 }.thenBy { ch ->
                     val t = ch.tStamp.toLongOrNull() ?: 0L
                     if (t <= 0L) 0L else t   // dalam grup, urut berdasarkan waktu
