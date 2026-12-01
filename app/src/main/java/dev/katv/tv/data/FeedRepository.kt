@@ -122,8 +122,16 @@ object FeedRepository {
     private fun kickoffToEpoch(s: String): String {
         if (s.isBlank()) return ""
         return try {
+            // PENTING: api.esportex.site mengirim kickoff dalam UTC, BUKAN WIB.
+            // Terbukti dengan mencocokkan event yang sama di api.ppv.st (epoch asli):
+            //   "Lecce vs Atalanta"  PPW=2026-11-30 17:30 UTC  EsportEx="2026-12-01 00:30"
+            //   selisihnya TEPAT 7 jam untuk SEMUA event -> string EsportEx = UTC.
+            // Kode lama mem-parse dengan Asia/Jakarta (+7) sehingga setiap kickoff
+            // bergeser 7 jam: event yang sudah selesai tampil "LIVE" (dan gagal
+            // diputar -> "Couldn't play video"), event yang akan datang tampil
+            // "UPCOMING" padahal sudah mulai.
             val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
-            fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Jakarta")
+            fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
             val ms = fmt.parse(s.trim())?.time ?: return ""
             (ms / 1000).toString()
         } catch (e: Exception) { "" }
@@ -629,7 +637,11 @@ object FeedRepository {
                     row.put("region_name", "Events")
                     row.put("id", e.optString("slug", "esx_$i"))
                     row.put("name", tag)
-                    row.put("tagline", "$kickoff WIB - $tag")
+                    // kickoff dari API = UTC. Jangan tempel "WIB" ke string mentah
+                    // (itu bikin jam tampil salah 7 jam); konversi epoch -> WIB.
+                    val koEpoch = kickoffToEpoch(kickoff).toLongOrNull() ?: 0L
+                    val jamWib = if (koEpoch > 0L) epochToWib(koEpoch) else "LIVE"
+                    row.put("tagline", "$jamWib - $tag")
                     row.put("hls", stream)
                     row.put("servers", servers.toString())
                     row.put("logo", e.optString("poster", ""))
