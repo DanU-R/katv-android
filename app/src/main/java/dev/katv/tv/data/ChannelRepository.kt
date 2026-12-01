@@ -243,7 +243,23 @@ object ChannelRepository {
                         else -> 6
                     }
                 }.thenBy { it.name })
-            return events.mapIndexed { index, ch ->
+
+            // FALLBACK saat startup: kalau filter waktu menghabiskan semua event
+            // (biasanya karena app baru dibuka dan masih memakai asset channels.json
+            // yang isinya pertandingan lama), JANGAN tampilkan "No channels available".
+            // Sync feed berjalan di background dan akan mengganti daftar ini dalam
+            // 10-30 detik. Tanpa fallback, user melihat layar kosong + pesan error
+            // setiap kali membuka app dari kondisi bersih.
+            val shown = if (events.isEmpty()) {
+                all.filter { it.region.equals("EV", true) }
+                    .distinctBy { it.id }
+                    .sortedWith(compareBy<ChannelDto> { ch ->
+                        val t = ch.tStamp.toLongOrNull() ?: 0L
+                        if (t <= 0L) Long.MAX_VALUE else t
+                    }.thenBy { it.name })
+            } else events
+
+            return shown.mapIndexed { index, ch ->
                 val (teams, whenWib, status) = parseEventTagline(ch.tagline, ch.tStamp, ch.sStamp)
                 ChannelCard(
                     number = "%02d".format(index + 1),
